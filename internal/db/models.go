@@ -24,6 +24,10 @@ type Forward struct {
 	MaxConns    int    `gorm:"default:0" json:"max_conns"`
 	Description string `gorm:"size:500" json:"description"`
 
+	// Enabled is the control input for the sync loop: disabled forwards keep
+	// their row but are never started, and running ones are stopped on sync.
+	Enabled bool `gorm:"default:true;not null" json:"enabled"`
+
 	// Timestamps
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`

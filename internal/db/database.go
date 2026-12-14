@@ -142,6 +142,7 @@ type ForwardWithStatus struct {
 	ServiceAddr string    `gorm:"column:service_addr" json:"service_addr"`
 	MaxConns    int       `gorm:"column:max_conns" json:"max_conns"`
 	Description string    `gorm:"column:description" json:"description"`
+	Enabled     bool      `gorm:"column:enabled" json:"enabled"`
 	CreatedAt   time.Time `gorm:"column:created_at" json:"created_at"`
 	UpdatedAt   time.Time `gorm:"column:updated_at" json:"updated_at"`
 
@@ -162,6 +163,7 @@ func (fws *ForwardWithStatus) ToForward() Forward {
 		ServiceAddr: fws.ServiceAddr,
 		MaxConns:    fws.MaxConns,
 		Description: fws.Description,
+		Enabled:     fws.Enabled,
 		CreatedAt:   fws.CreatedAt,
 		UpdatedAt:   fws.UpdatedAt,
 	}
@@ -202,6 +204,7 @@ func (d *Database) ListForwardsWithStatus() ([]ForwardWithStatus, error) {
 			f.service_addr,
 			f.max_conns,
 			f.description,
+			f.enabled,
 			f.created_at,
 			f.updated_at,
 			fs.status,
