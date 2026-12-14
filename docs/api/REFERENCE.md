@@ -109,6 +109,7 @@ List all port forwarding rules.
     "listen_addr": "127.0.0.1:8888",
     "service_host": "vmr.u24",
     "service_addr": "127.0.0.1:8888",
+    "enabled": true,
     "created_at": "2026-03-15T10:00:00Z"
   },
   {
@@ -118,6 +119,7 @@ List all port forwarding rules.
     "listen_addr": ":4000",
     "service_host": "local",
     "service_addr": "127.0.0.1:4000",
+    "enabled": true,
     "created_at": "2026-03-15T10:05:00Z"
   }
 ]
@@ -127,6 +129,7 @@ List all port forwarding rules.
 - `stopped` - Forward not running
 - `running` - Forward actively running
 - `error` - Forward encountered error (auto-rebuild in progress)
+- `disabled` - Forward switched off via PATCH; its row is kept in the database and the sync loop stops it
 
 ---
 
@@ -147,6 +150,7 @@ Get details of a specific forward.
   "service_addr": "127.0.0.1:8888",
   "max_conns": 0,
   "description": "Forward description",
+  "enabled": true,
   "created_at": "2026-03-15T10:00:00Z",
   "updated_at": "2026-03-15T10:00:00Z"
 }
@@ -167,7 +171,7 @@ Get details of a specific forward.
 
 **PATCH** `/api/v1/forwards/:id`
 
-Enable or disable a port forwarding rule without deleting it. A disabled forward keeps its row in the database; the sync loop (every 10 seconds) stops it and records status `"disabled"`. Re-enabling restarts it on the next sync.
+Enable or disable a port forwarding rule without deleting it. A PATCH does not take effect instantly: the daemon's sync loop applies it on its next run (default every 10 seconds). A disabled forward keeps its row in the database; the sync loop stops it and records status `"disabled"`. Re-enabling restarts it on the next sync.
 
 **Request Body:**
 ```json
@@ -226,7 +230,13 @@ curl -X PATCH http://localhost:8080/api/v1/forwards/uuid \
 
 Delete a port forwarding rule.
 
-**Response:** `204 No Content`
+**Response:** `200 OK`
+```json
+{
+  "message": "forward deleted",
+  "id": "uuid"
+}
+```
 
 **Error Response (404):**
 ```json
