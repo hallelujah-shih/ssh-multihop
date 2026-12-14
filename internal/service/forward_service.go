@@ -347,12 +347,13 @@ func (s *ForwardService) sync() {
 		return
 	}
 
-	// Build database ID set and convert to Forward slice
-	dbIDs := make(map[string]bool)
+	// Build database forward lookup (by ID) and convert to Forward slice
+	dbForwardsByID := make(map[string]db.Forward)
 	dbForwards := make([]db.Forward, len(dbForwardsWithStatus))
 	for i, fwdWithStatus := range dbForwardsWithStatus {
-		dbForwards[i] = fwdWithStatus.ToForward()
-		dbIDs[fwdWithStatus.ForwardID] = true
+		fwd := fwdWithStatus.ToForward()
+		dbForwards[i] = fwd
+		dbForwardsByID[fwdWithStatus.ForwardID] = fwd
 	}
 
 	// Find forwards to start (in DB, not in memory)
@@ -364,6 +365,13 @@ func (s *ForwardService) sync() {
 		s.mu.RUnlock()
 
 		if !exists {
+			// Disabled forwards keep their row but must never be started;
+			// skip before touching pendingStarts/backoff bookkeeping.
+			if !fwd.Enabled {
+				zap.L().Debug("Skipping disabled forward", zap.String("id", fwd.ID))
+				continue
+			}
+
 			// Check if this forward is already being started (prevents duplicate starts)
 			s.pendingMu.Lock()
 			if s.pendingStarts[fwd.ID] {
@@ -432,22 +440,35 @@ func (s *ForwardService) sync() {
 		}
 	}
 
-	// Find forwards to stop (in memory, not in DB)
+	// Find forwards to stop (in memory, missing from DB or disabled in DB)
 	s.mu.Lock()
 	for id, wrapper := range s.forwards {
-		if !dbIDs[id] {
+		dbFwd, inDB := dbForwardsByID[id]
+		if inDB && dbFwd.Enabled {
+			continue
+		}
+
+		if inDB {
+			zap.L().Info("Stopping disabled forward",
+				zap.String("id", id))
+		} else {
 			zap.L().Info("Stopping deleted forward",
 				zap.String("id", id))
-
-			delete(s.forwards, id)
-
-			// Stop asynchronously (don't block sync loop)
-			go func(w ForwardWrapper, forwardID string) {
-				s.stopWrapper(w)
-				zap.L().Info("Forward stopped and cleaned up",
-					zap.String("id", forwardID))
-			}(wrapper, id)
 		}
+
+		delete(s.forwards, id)
+
+		// Stop asynchronously (don't block sync loop); a disabled forward
+		// (row still present) records "disabled", a deleted one is left
+		// to the status cleanup on Start.
+		go func(w ForwardWrapper, forwardID string, markDisabled bool) {
+			s.stopWrapper(w)
+			if markDisabled {
+				s.updateStatus(forwardID, "disabled", "")
+			}
+			zap.L().Info("Forward stopped and cleaned up",
+				zap.String("id", forwardID))
+		}(wrapper, id, inDB)
 	}
 	s.mu.Unlock()
 
@@ -459,6 +480,10 @@ func (s *ForwardService) sync() {
 	s.mu.RLock()
 	for id, wrapper := range s.forwards {
 		if wrapperStatus(wrapper) == forwarding.StatusError {
+			// A disabled forward must never be rebuilt; collect only enabled ones.
+			if f, ok := dbForwardsByID[id]; ok && !f.Enabled {
+				continue
+			}
 			// Collect forwards to rebuild, process later
 			errorForwards = append(errorForwards, id)
 			errorForwardWrappers = append(errorForwardWrappers, wrapper)
@@ -565,6 +590,30 @@ func (s *ForwardService) DeleteForward(id string) error {
 	zap.L().Info("Forward deleted from database", zap.String("id", id))
 
 	// Sync loop will detect and stop within 5 seconds
+	return nil
+}
+
+// SetForwardEnabled toggles the enabled flag of a forward in the database.
+// It does not start or stop anything itself; the sync loop applies the change
+// on its next run (within syncInterval).
+func (s *ForwardService) SetForwardEnabled(id string, enabled bool) error {
+	forward, err := s.db.GetForward(id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrForwardNotFound
+		}
+		return fmt.Errorf("failed to get forward: %w", err)
+	}
+
+	forward.Enabled = enabled
+	if err := s.db.UpdateForward(forward); err != nil {
+		return fmt.Errorf("failed to update forward: %w", err)
+	}
+
+	zap.L().Info("Forward enabled flag updated",
+		zap.String("id", id),
+		zap.Bool("enabled", enabled))
+
 	return nil
 }
 
