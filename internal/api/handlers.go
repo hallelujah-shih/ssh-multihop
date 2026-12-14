@@ -47,6 +47,11 @@ type CreateForwardRequest struct {
 	Sync        bool           `json:"sync,omitempty"` // If true, wait for forward to become active
 }
 
+// UpdateForwardRequest represents the request to enable/disable a forward
+type UpdateForwardRequest struct {
+	Enabled *bool `json:"enabled"`
+}
+
 const (
 	// syncTimeout is the maximum time to wait for a forward to become active
 	syncTimeout = 30 * time.Second
@@ -290,6 +295,75 @@ func (h *Handlers) GetForward(c *gin.Context) {
 		return
 	}
 
+	c.JSON(http.StatusOK, forward)
+}
+
+// UpdateForward handles PATCH /api/v1/forwards/:id
+// Toggles the enabled flag of a forward; the sync loop applies the
+// start/stop within its interval.
+func (h *Handlers) UpdateForward(c *gin.Context) {
+	id := c.Param("id")
+	if id == "" {
+		c.JSON(http.StatusBadRequest, ErrorResponse{
+			Error: "Invalid forward ID",
+			Code:  "INVALID_ID",
+		})
+		return
+	}
+
+	var req UpdateForwardRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		zap.L().Warn("Invalid update forward request", zap.Error(err))
+		c.JSON(http.StatusBadRequest, ErrorResponse{
+			Error:   "Invalid request",
+			Details: err.Error(),
+			Code:    "INVALID_REQUEST",
+		})
+		return
+	}
+
+	if req.Enabled == nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{
+			Error:   "Invalid request",
+			Details: "field 'enabled' (boolean) is required",
+			Code:    "INVALID_REQUEST",
+		})
+		return
+	}
+
+	if err := h.service.SetForwardEnabled(id, *req.Enabled); err != nil {
+		if errors.Is(err, service.ErrForwardNotFound) {
+			c.JSON(http.StatusNotFound, ErrorResponse{
+				Error:   "Forward not found",
+				Details: fmt.Sprintf("forward with id '%s' does not exist", id),
+				Code:    "NOT_FOUND",
+			})
+			return
+		}
+
+		zap.L().Error("Failed to update forward", zap.String("id", id), zap.Error(err))
+		c.JSON(http.StatusInternalServerError, ErrorResponse{
+			Error:   "Failed to update forward",
+			Details: err.Error(),
+			Code:    "UPDATE_FAILED",
+		})
+		return
+	}
+
+	forward, err := h.service.GetForward(id)
+	if err != nil {
+		zap.L().Error("Failed to get updated forward", zap.String("id", id), zap.Error(err))
+		c.JSON(http.StatusInternalServerError, ErrorResponse{
+			Error:   "Failed to get forward",
+			Details: err.Error(),
+			Code:    "GET_FAILED",
+		})
+		return
+	}
+
+	zap.L().Info("Forward updated",
+		zap.String("id", id),
+		zap.Bool("enabled", *req.Enabled))
 	c.JSON(http.StatusOK, forward)
 }
 
