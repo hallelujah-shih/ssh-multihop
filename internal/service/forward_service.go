@@ -196,7 +196,7 @@ func (s *ForwardService) Start() error {
 
 	zap.L().Info("ForwardService started",
 		zap.Duration("sync_interval", s.syncInterval),
-		zap.Int("active_forwards", len(s.forwards)))
+		zap.Int("active_forwards", s.activeForwardCount()))
 
 	return nil
 }
@@ -420,7 +420,7 @@ func (s *ForwardService) sync() {
 					zap.L().Debug("Skipping start due to exponential backoff",
 						zap.String("id", fwd.ID),
 						zap.Duration("next_rebuild_in", nextRebuildIn),
-						zap.Int("consecutive_failures", s.consecutiveFailures[fwd.ID]))
+						zap.Int("consecutive_failures", s.failureCount(fwd.ID)))
 					shouldStart = false
 
 					// Release pending lock since we're not starting
@@ -430,7 +430,7 @@ func (s *ForwardService) sync() {
 				} else {
 					zap.L().Info("Starting error forward after backoff",
 						zap.String("id", fwd.ID),
-						zap.Int("consecutive_failures", s.consecutiveFailures[fwd.ID]))
+						zap.Int("consecutive_failures", s.failureCount(fwd.ID)))
 				}
 			}
 
@@ -558,13 +558,13 @@ func (s *ForwardService) sync() {
 			zap.L().Debug("Skipping rebuild due to exponential backoff",
 				zap.String("id", id),
 				zap.Duration("next_rebuild_in", nextRebuildIn),
-				zap.Int("consecutive_failures", s.consecutiveFailures[id]))
+				zap.Int("consecutive_failures", s.failureCount(id)))
 			continue
 		}
 
 		zap.L().Info("Detected StatusError, triggering rebuild",
 			zap.String("id", id),
-			zap.Int("consecutive_failures", s.consecutiveFailures[id]))
+			zap.Int("consecutive_failures", s.failureCount(id)))
 
 		// Rebuild synchronously
 		s.rebuildErrorForward(id, wrapper)
@@ -573,7 +573,7 @@ func (s *ForwardService) sync() {
 	zap.L().Debug("Sync: Completed sync",
 		zap.Duration("duration", time.Since(startTime)),
 		zap.Int("total_db_forwards", len(dbForwards)),
-		zap.Int("active_forwards", len(s.forwards)))
+		zap.Int("active_forwards", s.activeForwardCount()))
 }
 
 // CreateForward creates a new forward (DB only, sync loop will start it)
@@ -667,6 +667,22 @@ func (s *ForwardService) SetForwardEnabled(id string, enabled bool) error {
 		zap.Bool("enabled", enabled))
 
 	return nil
+}
+
+// failureCount reads the rebuild backoff counter under the service lock.
+// Backoff state is written by start/stop goroutines, so callers must not read
+// the map without the lock.
+func (s *ForwardService) failureCount(forwardID string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.consecutiveFailures[forwardID]
+}
+
+// activeForwardCount reads the in-memory forward map under the service lock.
+func (s *ForwardService) activeForwardCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.forwards)
 }
 
 // GetForward retrieves a forward
@@ -1111,7 +1127,7 @@ func (s *ForwardService) rebuildErrorForward(forwardID string, wrapper ForwardWr
 
 	zap.L().Info("Rebuilding error forward",
 		zap.String("id", forwardID),
-		zap.Int("consecutive_failures", s.consecutiveFailures[forwardID]))
+		zap.Int("consecutive_failures", s.failureCount(forwardID)))
 
 	// Step 1: Delete from forwards map
 	s.mu.Lock()
