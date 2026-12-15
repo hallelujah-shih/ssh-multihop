@@ -50,6 +50,11 @@ type ForwardService struct {
 	pendingStarts map[string]bool // Track forward IDs currently being started
 	pendingMu     sync.Mutex      // Protect pendingStarts map
 
+	// Pending stops tracking (prevents starting a forward while its previous
+	// listener is still closing after a disable)
+	pendingStops   map[string]bool // Track forward IDs currently being stopped
+	pendingStopsMu sync.Mutex      // Protect pendingStops map
+
 	// SSH config caching to avoid repeated file I/O and parsing
 	sshConfigCache map[string]*config.SSHConfig // configPath -> parsed SSH config
 	cacheMu        sync.RWMutex                 // Protect sshConfigCache
@@ -88,6 +93,7 @@ func New(database *db.Database) (*ForwardService, error) {
 		baseBackoff:         1 * time.Second,   // base backoff 1s
 		maxBackoff:          120 * time.Second, // max backoff 120s
 		pendingStarts:       make(map[string]bool),
+		pendingStops:        make(map[string]bool),
 		sshConfigCache:      make(map[string]*config.SSHConfig),
 	}
 
@@ -122,6 +128,7 @@ func NewWithContext(ctx context.Context, database *db.Database) (*ForwardService
 		baseBackoff:         1 * time.Second,   // base backoff 1s
 		maxBackoff:          120 * time.Second, // max backoff 120s
 		pendingStarts:       make(map[string]bool),
+		pendingStops:        make(map[string]bool),
 		sshConfigCache:      make(map[string]*config.SSHConfig),
 	}
 
@@ -164,6 +171,14 @@ func (s *ForwardService) Start() error {
 
 	// Start each forward
 	for _, fwd := range forwards {
+		if !fwd.Enabled {
+			zap.L().Info("Skipping disabled forward on start",
+				zap.String("id", fwd.ID))
+			// CleanStatuses wiped all status rows above, so record "disabled"
+			// here to keep GET /status/:id observability intact.
+			s.updateStatus(fwd.ID, "disabled", "")
+			continue
+		}
 		if err := s.startForward(&fwd); err != nil {
 			zap.L().Error("Failed to start forward",
 				zap.String("id", fwd.ID),
@@ -181,7 +196,7 @@ func (s *ForwardService) Start() error {
 
 	zap.L().Info("ForwardService started",
 		zap.Duration("sync_interval", s.syncInterval),
-		zap.Int("active_forwards", len(s.forwards)))
+		zap.Int("active_forwards", s.activeForwardCount()))
 
 	return nil
 }
@@ -347,12 +362,13 @@ func (s *ForwardService) sync() {
 		return
 	}
 
-	// Build database ID set and convert to Forward slice
-	dbIDs := make(map[string]bool)
+	// Build database forward lookup (by ID) and convert to Forward slice
+	dbForwardsByID := make(map[string]db.Forward)
 	dbForwards := make([]db.Forward, len(dbForwardsWithStatus))
 	for i, fwdWithStatus := range dbForwardsWithStatus {
-		dbForwards[i] = fwdWithStatus.ToForward()
-		dbIDs[fwdWithStatus.ForwardID] = true
+		fwd := fwdWithStatus.ToForward()
+		dbForwards[i] = fwd
+		dbForwardsByID[fwdWithStatus.ForwardID] = fwd
 	}
 
 	// Find forwards to start (in DB, not in memory)
@@ -364,6 +380,24 @@ func (s *ForwardService) sync() {
 		s.mu.RUnlock()
 
 		if !exists {
+			// Disabled forwards keep their row but must never be started;
+			// skip before touching pendingStarts/backoff bookkeeping.
+			if !fwd.Enabled {
+				zap.L().Debug("Skipping disabled forward", zap.String("id", fwd.ID))
+				continue
+			}
+
+			// A forward whose previous listener is still closing must not be
+			// started this cycle; the next sync will pick it up.
+			s.pendingStopsMu.Lock()
+			stopping := s.pendingStops[fwd.ID]
+			s.pendingStopsMu.Unlock()
+			if stopping {
+				zap.L().Debug("Forward still stopping, skipping start this cycle",
+					zap.String("id", fwd.ID))
+				continue
+			}
+
 			// Check if this forward is already being started (prevents duplicate starts)
 			s.pendingMu.Lock()
 			if s.pendingStarts[fwd.ID] {
@@ -386,7 +420,7 @@ func (s *ForwardService) sync() {
 					zap.L().Debug("Skipping start due to exponential backoff",
 						zap.String("id", fwd.ID),
 						zap.Duration("next_rebuild_in", nextRebuildIn),
-						zap.Int("consecutive_failures", s.consecutiveFailures[fwd.ID]))
+						zap.Int("consecutive_failures", s.failureCount(fwd.ID)))
 					shouldStart = false
 
 					// Release pending lock since we're not starting
@@ -396,7 +430,7 @@ func (s *ForwardService) sync() {
 				} else {
 					zap.L().Info("Starting error forward after backoff",
 						zap.String("id", fwd.ID),
-						zap.Int("consecutive_failures", s.consecutiveFailures[fwd.ID]))
+						zap.Int("consecutive_failures", s.failureCount(fwd.ID)))
 				}
 			}
 
@@ -417,7 +451,18 @@ func (s *ForwardService) sync() {
 					s.pendingMu.Unlock()
 				}()
 
-				if err := s.startForward(&f); err != nil {
+				// Re-read the row: the sync snapshot may be stale — the forward
+				// could have been disabled or deleted between the snapshot and
+				// this goroutine's run. Skip without touching backoff bookkeeping.
+				current, err := s.db.GetForward(f.ID)
+				if err != nil || !current.Enabled {
+					zap.L().Debug("Forward missing or disabled before start, skipping",
+						zap.String("id", f.ID),
+						zap.Error(err))
+					return
+				}
+
+				if err := s.startForward(current); err != nil {
 					zap.L().Error("Failed to start forward",
 						zap.String("id", f.ID),
 						zap.Error(err))
@@ -432,22 +477,49 @@ func (s *ForwardService) sync() {
 		}
 	}
 
-	// Find forwards to stop (in memory, not in DB)
+	// Find forwards to stop (in memory, missing from DB or disabled in DB)
 	s.mu.Lock()
 	for id, wrapper := range s.forwards {
-		if !dbIDs[id] {
+		dbFwd, inDB := dbForwardsByID[id]
+		if inDB && dbFwd.Enabled {
+			continue
+		}
+
+		if inDB {
+			zap.L().Info("Stopping disabled forward",
+				zap.String("id", id))
+		} else {
 			zap.L().Info("Stopping deleted forward",
 				zap.String("id", id))
-
-			delete(s.forwards, id)
-
-			// Stop asynchronously (don't block sync loop)
-			go func(w ForwardWrapper, forwardID string) {
-				s.stopWrapper(w)
-				zap.L().Info("Forward stopped and cleaned up",
-					zap.String("id", forwardID))
-			}(wrapper, id)
 		}
+
+		delete(s.forwards, id)
+
+		// Mark the stop as pending before launching the goroutine so a
+		// re-enable cannot start the same bind while the listener closes.
+		s.pendingStopsMu.Lock()
+		s.pendingStops[id] = true
+		s.pendingStopsMu.Unlock()
+
+		// Stop asynchronously (don't block sync loop); a disabled forward
+		// (row still present) records "disabled", clears its rebuild backoff
+		// so a re-enable starts fresh, and a deleted one is left to the
+		// status cleanup on Start.
+		go func(w ForwardWrapper, forwardID string, markDisabled bool) {
+			s.stopWrapper(w)
+			s.pendingStopsMu.Lock()
+			delete(s.pendingStops, forwardID)
+			s.pendingStopsMu.Unlock()
+			if markDisabled {
+				s.updateStatus(forwardID, "disabled", "")
+				s.mu.Lock()
+				delete(s.consecutiveFailures, forwardID)
+				delete(s.lastRebuildTime, forwardID)
+				s.mu.Unlock()
+			}
+			zap.L().Info("Forward stopped and cleaned up",
+				zap.String("id", forwardID))
+		}(wrapper, id, inDB)
 	}
 	s.mu.Unlock()
 
@@ -459,6 +531,11 @@ func (s *ForwardService) sync() {
 	s.mu.RLock()
 	for id, wrapper := range s.forwards {
 		if wrapperStatus(wrapper) == forwarding.StatusError {
+			// Defence in depth: rebuildErrorForward re-checks the database
+			// row before restarting, so this is only an early filter.
+			if f, ok := dbForwardsByID[id]; ok && !f.Enabled {
+				continue
+			}
 			// Collect forwards to rebuild, process later
 			errorForwards = append(errorForwards, id)
 			errorForwardWrappers = append(errorForwardWrappers, wrapper)
@@ -481,13 +558,13 @@ func (s *ForwardService) sync() {
 			zap.L().Debug("Skipping rebuild due to exponential backoff",
 				zap.String("id", id),
 				zap.Duration("next_rebuild_in", nextRebuildIn),
-				zap.Int("consecutive_failures", s.consecutiveFailures[id]))
+				zap.Int("consecutive_failures", s.failureCount(id)))
 			continue
 		}
 
 		zap.L().Info("Detected StatusError, triggering rebuild",
 			zap.String("id", id),
-			zap.Int("consecutive_failures", s.consecutiveFailures[id]))
+			zap.Int("consecutive_failures", s.failureCount(id)))
 
 		// Rebuild synchronously
 		s.rebuildErrorForward(id, wrapper)
@@ -496,7 +573,7 @@ func (s *ForwardService) sync() {
 	zap.L().Debug("Sync: Completed sync",
 		zap.Duration("duration", time.Since(startTime)),
 		zap.Int("total_db_forwards", len(dbForwards)),
-		zap.Int("active_forwards", len(s.forwards)))
+		zap.Int("active_forwards", s.activeForwardCount()))
 }
 
 // CreateForward creates a new forward (DB only, sync loop will start it)
@@ -566,6 +643,46 @@ func (s *ForwardService) DeleteForward(id string) error {
 
 	// Sync loop will detect and stop within 5 seconds
 	return nil
+}
+
+// SetForwardEnabled toggles the enabled flag of a forward in the database.
+// It does not start or stop anything itself; the sync loop applies the change
+// on its next run (within syncInterval).
+func (s *ForwardService) SetForwardEnabled(id string, enabled bool) error {
+	forward, err := s.db.GetForward(id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrForwardNotFound
+		}
+		return fmt.Errorf("failed to get forward: %w", err)
+	}
+
+	forward.Enabled = enabled
+	if err := s.db.UpdateForward(forward); err != nil {
+		return fmt.Errorf("failed to update forward: %w", err)
+	}
+
+	zap.L().Info("Forward enabled flag updated",
+		zap.String("id", id),
+		zap.Bool("enabled", enabled))
+
+	return nil
+}
+
+// failureCount reads the rebuild backoff counter under the service lock.
+// Backoff state is written by start/stop goroutines, so callers must not read
+// the map without the lock.
+func (s *ForwardService) failureCount(forwardID string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.consecutiveFailures[forwardID]
+}
+
+// activeForwardCount reads the in-memory forward map under the service lock.
+func (s *ForwardService) activeForwardCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.forwards)
 }
 
 // GetForward retrieves a forward
@@ -1010,7 +1127,7 @@ func (s *ForwardService) rebuildErrorForward(forwardID string, wrapper ForwardWr
 
 	zap.L().Info("Rebuilding error forward",
 		zap.String("id", forwardID),
-		zap.Int("consecutive_failures", s.consecutiveFailures[forwardID]))
+		zap.Int("consecutive_failures", s.failureCount(forwardID)))
 
 	// Step 1: Delete from forwards map
 	s.mu.Lock()
@@ -1030,6 +1147,15 @@ func (s *ForwardService) rebuildErrorForward(forwardID string, wrapper ForwardWr
 			zap.Error(err))
 		// Record failure - will trigger exponential backoff
 		s.recordRebuildFailure(forwardID)
+		return
+	}
+
+	// The row may have been disabled after this wrapper was collected;
+	// never restart a disabled forward.
+	if !dbForward.Enabled {
+		zap.L().Info("Skipping rebuild of disabled forward",
+			zap.String("id", forwardID))
+		s.updateStatus(forwardID, "disabled", "")
 		return
 	}
 

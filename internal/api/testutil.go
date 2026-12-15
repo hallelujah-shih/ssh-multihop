@@ -56,6 +56,7 @@ func createTestServer(t *testing.T, svc *service.ForwardService, database *db.Da
 	router.POST("/api/v1/forwards", handlers.CreateForward)
 	router.GET("/api/v1/forwards", handlers.ListForwards)
 	router.GET("/api/v1/forwards/:id", handlers.GetForward)
+	router.PATCH("/api/v1/forwards/:id", handlers.UpdateForward)
 	router.DELETE("/api/v1/forwards/:id", handlers.DeleteForward)
 	router.GET("/api/v1/status", handlers.ListStatuses)
 	router.GET("/api/v1/status/:id", handlers.GetStatus)

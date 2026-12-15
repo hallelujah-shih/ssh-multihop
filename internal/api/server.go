@@ -43,6 +43,7 @@ func NewServer(cfg Config, svc *service.ForwardService, database *db.Database) *
 		v1.POST("/forwards", handlers.CreateForward)
 		v1.GET("/forwards", handlers.ListForwards)
 		v1.GET("/forwards/:id", handlers.GetForward)
+		v1.PATCH("/forwards/:id", handlers.UpdateForward)
 		v1.DELETE("/forwards/:id", handlers.DeleteForward)
 
 		// Status
